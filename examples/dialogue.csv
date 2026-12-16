@@ -1,0 +1,7 @@
+key,source,target,context
+guard_1,Turn right at the gate.,,speaker: Guard
+guard_2,That's right!,,speaker: Guard
+elder_1,"Welcome, traveler. The village needs your help.",,speaker: Elder
+elder_2,Complete the quest and return to me.,,speaker: Elder
+ui_play,Play,,
+ui_settings,Settings,,

@@ -1,0 +1,9 @@
+#. speaker: Elder
+msgid "Welcome, traveler."
+msgstr ""
+
+msgid "Play"
+msgstr ""
+
+msgid "You dealt {0} damage!"
+msgstr ""

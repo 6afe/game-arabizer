@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xliff version="1.2" xmlns="urn:oasis:names:tc:xliff:document:1.2">
+  <file source-language="en" datatype="plaintext" original="menu">
+    <body>
+      <trans-unit id="menu.play"><source>Play</source></trans-unit>
+      <trans-unit id="menu.settings"><source>Settings</source></trans-unit>
+      <trans-unit id="hud.gold"><source>Gold: %05d</source></trans-unit>
+    </body>
+  </file>
+</xliff>

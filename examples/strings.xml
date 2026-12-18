@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android strings.xml example: npx game-arabizer translate examples/strings.xml --provider mock --out strings.ar.xml -->
+<resources>
+    <string name="app_name" translatable="false">Phoenix Quest</string>
+    <string name="menu_play">Play</string>
+    <string name="menu_settings">Settings</string>
+    <string name="hud_health">Health: %1$d</string>
+    <plurals name="coins">
+        <item quantity="one">%d coin</item>
+        <item quantity="other">%d coins</item>
+    </plurals>
+    <string-array name="difficulty">
+        <item>Easy</item>
+        <item>Hard</item>
+    </string-array>
+</resources>

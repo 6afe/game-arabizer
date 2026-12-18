@@ -10,7 +10,17 @@
  * experimental OCR-overlay concept and its limitations.
  */
 
-export const version = "1.0.0";
+import {
+  DIALECTS, DIALECT_IDS, DIALECT_HIERARCHY, resolveDialect, getDialect, dialectPrompt,
+  detectDialect, dialectQaFlags, isUiKey,
+} from "./dialects.js";
+
+export {
+  DIALECTS, DIALECT_IDS, DIALECT_HIERARCHY, resolveDialect, getDialect, dialectPrompt,
+  detectDialect, dialectQaFlags, isUiKey,
+};
+
+export const version = "1.4.0";
 
 function assertString(value, name = "text") {
   if (typeof value !== "string") throw new TypeError(`${name} must be a string`);
@@ -23,11 +33,17 @@ function assertString(value, name = "text") {
 
 /**
  * Guess a localization format from a filename (and optionally content).
- * Returns one of: json, rpgmaker, csv, godot, po, yaml, renpy.
+ * Returns one of: json, rpgmaker, csv, godot, po, yaml, renpy, xml
+ * (Android strings.xml), xliff (XLIFF 1.2/2.x, incl. Unity Localization
+ * exports), properties (Java .properties), ini.
  */
 export function detectFormat(filename = "", content = "") {
   const name = String(filename).toLowerCase();
   if (name.endsWith(".po") || name.endsWith(".pot")) return "po";
+  if (name.endsWith(".xlf") || name.endsWith(".xliff")) return "xliff";
+  if (name.endsWith(".xml")) return "xml";
+  if (name.endsWith(".properties")) return "properties";
+  if (name.endsWith(".ini")) return "ini";
   if (name.endsWith(".rpy")) return "renpy";
   if (name.endsWith(".yaml") || name.endsWith(".yml")) return "yaml";
   if (name.endsWith(".csv")) {
@@ -237,10 +253,178 @@ function extractRenpy(content) {
   return entries;
 }
 
+
+/* Android strings.xml + Java .properties / INI */
+
+/* XLIFF 1.2 / 2.x (Unity Localization, Unreal, Weblate, CAT tools) */
+
+const XLF_BARE_AMP = /&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/g;
+
+/** Inline tags (<g>, <x/>, <ph>, <pc>…) are kept verbatim as text so the
+ *  placeholder protection treats them as untouchable. */
+function xlfEscape(text) {
+  return String(text)
+    .replace(XLF_BARE_AMP, "&amp;")
+    .replace(/<(?!\/?[A-Za-z][^<>]*>)/g, "&lt;");
+}
+
+function xlfUnits(src) {
+  const units = [];
+  // XLIFF 1.2
+  for (const m of src.matchAll(/<trans-unit\b([^>]*)>([\s\S]*?)<\/trans-unit>/g)) {
+    const id = m[1].match(/\bid="([^"]*)"/)?.[1];
+    if (!id || /\btranslate="no"/.test(m[1])) continue;
+    const s = m[2].match(/<source\b[^>]*>([\s\S]*?)<\/source>/);
+    if (!s) continue;
+    const t = m[2].match(/<target\b[^>]*>([\s\S]*?)<\/target>/);
+    const note = m[2].match(/<note\b[^>]*>([\s\S]*?)<\/note>/)?.[1];
+    units.push({ key: id, source: s[1].trim(), target: t?.[1].trim(), context: note?.trim() });
+  }
+  // XLIFF 2.x: <unit id><segment><source/><target/></segment></unit>
+  for (const um of src.matchAll(/<unit\b([^>]*)>([\s\S]*?)<\/unit>/g)) {
+    const id = um[1].match(/\bid="([^"]*)"/)?.[1];
+    if (!id || /\btranslate="no"/.test(um[1])) continue;
+    const note = um[2].match(/<note\b[^>]*>([\s\S]*?)<\/note>/)?.[1];
+    const segs = [...um[2].matchAll(/<segment\b[^>]*>([\s\S]*?)<\/segment>/g)];
+    segs.forEach((sm, i) => {
+      const s = sm[1].match(/<source\b[^>]*>([\s\S]*?)<\/source>/);
+      if (!s) return;
+      const t = sm[1].match(/<target\b[^>]*>([\s\S]*?)<\/target>/);
+      units.push({ key: segs.length > 1 ? `${id}#${i}` : id, source: s[1].trim(),
+        target: t?.[1].trim(), context: note?.trim() });
+    });
+  }
+  return units;
+}
+
+function extractXliff(content) {
+  const entries = [];
+  for (const u of xlfUnits(assertString(content))) {
+    if (!u.source) continue;
+    const e = { key: u.key, source: u.source };
+    if (u.target) e.target = u.target;
+    if (u.context) e.context = u.context;
+    entries.push(e);
+  }
+  return entries;
+}
+
+function applyXliff(content, map) {
+  let out = assertString(content);
+  const put = (inner, value, state) => {
+    const t = `<target${state}>${xlfEscape(value)}</target>`;
+    return /<target\b[^>]*>[\s\S]*?<\/target>/.test(inner)
+      ? inner.replace(/<target\b[^>]*>[\s\S]*?<\/target>/, () => t)
+      : inner.replace(/(<\/source>)/, (m) => m + t);
+  };
+  out = out.replace(/(<trans-unit\b([^>]*)>)([\s\S]*?)(<\/trans-unit>)/g, (whole, open, attrs, inner, close) => {
+    const id = attrs.match(/\bid="([^"]*)"/)?.[1];
+    const value = id ? map.get(id) : undefined;
+    return value ? open + put(inner, value, ' state="translated"') + close : whole;
+  });
+  out = out.replace(/(<unit\b([^>]*)>)([\s\S]*?)(<\/unit>)/g, (whole, open, attrs, inner, close) => {
+    const id = attrs.match(/\bid="([^"]*)"/)?.[1];
+    if (!id) return whole;
+    let i = 0;
+    const total = (inner.match(/<segment\b/g) ?? []).length;
+    const next = inner.replace(/(<segment\b[^>]*>)([\s\S]*?)(<\/segment>)/g, (sw, so, si, sc) => {
+      const value = map.get(total > 1 ? `${id}#${i}` : id);
+      i++;
+      return value ? so + put(si, value, "") + sc : sw;
+    });
+    return open + next + close;
+  });
+  // declare the target language when the file does not yet
+  out = out.replace(/<file\b([^>]*)>/, (w, a) =>
+    /source-language=/.test(a) && !/target-language=/.test(a) // 1.2 only
+      ? `<file${a} target-language="ar">` : w);
+  out = out.replace(/<xliff\b([^>]*\bversion="2[^"]*"[^>]*)>/, (w, a) =>
+    /trgLang=/.test(a) ? w : `<xliff${a} trgLang="ar">`);
+  return out;
+}
+
+function xmlUnescape(text) {
+  return text
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+    .replace(/&amp;/g, "&")
+    // Android string escapes
+    .replace(/\\'/g, "'").replace(/\\"/g, '"').replace(/\\n/g, "\n")
+    .replace(/\\t/g, "\t").replace(/\\\\/g, "\\");
+}
+
+function xmlEscape(text) {
+  return String(text)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/'/g, "\\'").replace(/\n/g, "\\n");
+}
+
+function extractXml(content) {
+  const src = assertString(content);
+  const entries = [];
+  // <string name="x" ...>text</string> (skips translatable="false")
+  for (const m of src.matchAll(/<string\s+([^>]*)>([\s\S]*?)<\/string>/g)) {
+    const attrs = m[1];
+    const name = attrs.match(/\bname="([^"]+)"/)?.[1];
+    if (!name || /\btranslatable="false"/.test(attrs)) continue;
+    const source = xmlUnescape(m[2].trim());
+    if (source) entries.push({ key: name, source });
+  }
+  // <plurals name="x"><item quantity="one">…</item>…</plurals>
+  for (const m of src.matchAll(/<plurals\s+([^>]*)>([\s\S]*?)<\/plurals>/g)) {
+    const name = m[1].match(/\bname="([^"]+)"/)?.[1];
+    if (!name || /\btranslatable="false"/.test(m[1])) continue;
+    for (const item of m[2].matchAll(/<item\s+quantity="([^"]+)"[^>]*>([\s\S]*?)<\/item>/g)) {
+      const source = xmlUnescape(item[2].trim());
+      if (source) entries.push({
+        key: `${name}.${item[1]}`, source,
+        context: `plural form: ${item[1]} (Arabic has six plural categories: zero, one, two, few, many, other)`,
+      });
+    }
+  }
+  // <string-array name="x"><item>…</item>…</string-array>
+  for (const m of src.matchAll(/<string-array\s+([^>]*)>([\s\S]*?)<\/string-array>/g)) {
+    const name = m[1].match(/\bname="([^"]+)"/)?.[1];
+    if (!name || /\btranslatable="false"/.test(m[1])) continue;
+    let i = 0;
+    for (const item of m[2].matchAll(/<item[^>]*>([\s\S]*?)<\/item>/g)) {
+      const source = xmlUnescape(item[1].trim());
+      if (source) entries.push({ key: `${name}[${i}]`, source });
+      i++;
+    }
+  }
+  return entries;
+}
+
+function extractProperties(content, { sections = false } = {}) {
+  const entries = [];
+  let section = "";
+  // Join continuation lines (trailing single backslash).
+  const logical = assertString(content).replace(/\\\r?\n\s*/g, "");
+  for (const raw of logical.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#") || line.startsWith("!") || line.startsWith(";")) continue;
+    if (sections) {
+      const sec = line.match(/^\[([^\]]+)\]$/);
+      if (sec) { section = sec[1].trim(); continue; }
+    }
+    const m = line.match(/^([^=:]+?)\s*[=:]\s*(.*)$/);
+    if (!m) continue;
+    const key = (section ? `${section}.` : "") + m[1].trim();
+    const source = m[2].trim()
+      .replace(/\\n/g, "\n").replace(/\\t/g, "\t")
+      .replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+      .replace(/\\\\/g, "\\");
+    if (source) entries.push({ key, source });
+  }
+  return entries;
+}
+
 /**
  * Extract translatable strings from localization file content.
  * @param {string|object} content file content (object allowed for json)
- * @param {string} format json|rpgmaker|csv|godot|po|yaml|renpy
+ * @param {string} format json|rpgmaker|csv|godot|po|yaml|renpy|xml|xliff|properties|ini
  * @returns {{key:string, source:string, target?:string, context?:string}[]}
  */
 export function extractStrings(content, format) {
@@ -253,6 +437,10 @@ export function extractStrings(content, format) {
     case "po": return extractPo(content);
     case "yaml": return extractYaml(content);
     case "renpy": return extractRenpy(content);
+    case "xml": return extractXml(content);
+    case "xliff": return extractXliff(content);
+    case "properties": return extractProperties(content);
+    case "ini": return extractProperties(content, { sections: true });
     default: throw new TypeError(`Unsupported format: ${format}`);
   }
 }
@@ -262,7 +450,7 @@ export function extractStrings(content, format) {
 /* ------------------------------------------------------------------ */
 
 const PLACEHOLDER_RE =
-  /\{\{[^{}]+\}\}|\{[^{}]+\}|%[sdif%]|<[^>]+>|\[\/?[a-zA-Z][^\]]*\]|\\n|\$[A-Z_][A-Z0-9_]*/g;
+  /\{\{[^{}]+\}\}|\$\{[^{}]+\}|\{[^{}]+\}|%\([A-Za-z_][\w.]*\)[-+#0]*\d*(?:\.\d+)?[a-zA-Z]|%\d+\$[-+#0]*\d*(?:\.\d+)?[a-zA-Z]|%[-+#0]*\d*(?:\.\d+)?[sdiufxXoeEgGcp]|%%|<[^>]+>|\[\/?[a-zA-Z][^\]]*\]|&(?:[a-zA-Z]+|#\d+|#x[0-9a-fA-F]+);|\\[nt]|\\[A-Za-z]\[\d+\]|\$[A-Z_][A-Z0-9_]*|@[A-Za-z_]\w*@/g;
 
 /** List placeholders in a string, in order. */
 export function findPlaceholders(text) {
@@ -561,12 +749,38 @@ export function checkGlossary(source, translated, glossary) {
  * flagged) and strings containing replacement/control characters
  * (likely missing-glyph or encoding problems).
  */
+/**
+ * Resolve the character limit for a key: entry.maxChars wins, then
+ * options.maxChars (a number for all keys, or a {keyPrefix: limit} map
+ * where the longest matching prefix wins — e.g. {"menu.": 16, "hud.": 24}
+ * for tight UI), then undefined (no limit).
+ */
+export function resolveLengthLimit(entry, options = {}) {
+  if (Number.isFinite(entry?.maxChars)) return entry.maxChars;
+  const limit = options.maxChars;
+  if (Number.isFinite(limit)) return limit;
+  if (limit && typeof limit === "object") {
+    const key = String(entry?.key ?? "");
+    let best;
+    for (const [prefix, value] of Object.entries(limit)) {
+      if (key.startsWith(prefix) && Number.isFinite(value) &&
+          (best === undefined || prefix.length > best.prefix.length)) {
+        best = { prefix, value };
+      }
+    }
+    return best?.value;
+  }
+  return undefined;
+}
+
 export function coverageReport(entries, options = {}) {
   if (!Array.isArray(entries)) throw new TypeError("entries must be an array");
   const { maxExpansion = 1.8, minRatio = 0.3 } = options;
   const untranslated = [];
   const placeholderIssues = [];
   const lengthWarnings = [];
+  const lengthLimitIssues = [];
+  const glossaryViolations = [];
   const glyphIssues = [];
   const flags = [];
   let translated = 0;
@@ -591,11 +805,39 @@ export function coverageReport(entries, options = {}) {
     if (/[\uFFFD\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(target)) {
       glyphIssues.push({ key: entry.key, issue: "replacement/control character in translation" });
     }
+    const maxChars = resolveLengthLimit(entry, options);
+    if (maxChars !== undefined && [...String(target)].length > maxChars) {
+      lengthLimitIssues.push({
+        key: entry.key,
+        maxChars,
+        length: [...String(target)].length,
+        message: `translation is ${[...String(target)].length} characters, over the ${maxChars}-character UI limit for "${entry.key}"`,
+      });
+    }
     for (const flag of qaFlags(entry.source, target, options)) {
+      if (flag.type === "glossary") glossaryViolations.push({ key: entry.key, message: flag.message });
       if (flag.type === "placeholder" || flag.type === "length") continue; // already reported above
       flags.push({ key: entry.key, ...flag });
     }
   }
+  // Same source string translated two different ways = inconsistency a
+  // player will notice (e.g. "Settings" -> الإعدادات here, الضبط there).
+  const bySource = new Map();
+  for (const entry of entries) {
+    const target = entry.target ?? entry.translated ?? "";
+    if (!target || !String(target).trim()) continue;
+    const norm = String(entry.source).trim().toLowerCase();
+    if (!bySource.has(norm)) bySource.set(norm, { source: entry.source, variants: new Map() });
+    const group = bySource.get(norm);
+    if (!group.variants.has(target)) group.variants.set(target, []);
+    group.variants.get(target).push(entry.key);
+  }
+  const inconsistent = [...bySource.values()]
+    .filter((g) => g.variants.size > 1)
+    .map((g) => ({
+      source: g.source,
+      translations: [...g.variants.entries()].map(([translated, keys]) => ({ translated, keys })),
+    }));
   const total = entries.length;
   return {
     total,
@@ -605,12 +847,17 @@ export function coverageReport(entries, options = {}) {
     untranslated,
     placeholderIssues,
     lengthWarnings,
+    lengthLimitIssues,
+    glossaryViolations,
+    inconsistent,
     glyphIssues,
     flags,
     needsReview: new Set([
       ...flags.map((f) => f.key),
       ...placeholderIssues.map((f) => f.key),
       ...lengthWarnings.map((f) => f.key),
+      ...lengthLimitIssues.map((f) => f.key),
+      ...inconsistent.flatMap((g) => g.translations.flatMap((t) => t.keys)),
     ]).size,
     ok: untranslated.length === 0 && placeholderIssues.length === 0 && glyphIssues.length === 0,
   };
@@ -649,7 +896,9 @@ function poEscape(text) {
 /**
  * Produce localized file content by applying translations
  * (Map, plain object, or [{key, translated}]) to source content.
- * Supported writers: json, rpgmaker, csv, godot, po.
+ * Supported writers: json, rpgmaker, csv, godot, po, xml (Android
+ * strings.xml), properties, ini. Writers preserve comments, ordering
+ * and untouched lines; untranslated strings keep their source text.
  * Untranslated strings keep their source text.
  */
 export function applyTranslations(content, format, translations) {
@@ -698,8 +947,59 @@ export function applyTranslations(content, format, translations) {
       }
       return out.join("\n");
     }
+    case "xml": {
+      let out = assertString(content);
+      out = out.replace(/<string\s+([^>]*)>([\s\S]*?)<\/string>/g, (whole, attrs) => {
+        const name = attrs.match(/\bname="([^"]+)"/)?.[1];
+        const value = name ? map.get(name) : undefined;
+        return value ? `<string ${attrs}>${xmlEscape(value)}</string>` : whole;
+      });
+      out = out.replace(/<plurals\s+([^>]*)>([\s\S]*?)<\/plurals>/g, (whole, attrs, body) => {
+        const name = attrs.match(/\bname="([^"]+)"/)?.[1];
+        if (!name) return whole;
+        const next = body.replace(/<item\s+quantity="([^"]+)"([^>]*)>[\s\S]*?<\/item>/g,
+          (item, quantity, rest) => {
+            const value = map.get(`${name}.${quantity}`);
+            return value ? `<item quantity="${quantity}"${rest}>${xmlEscape(value)}</item>` : item;
+          });
+        return `<plurals ${attrs}>${next}</plurals>`;
+      });
+      out = out.replace(/<string-array\s+([^>]*)>([\s\S]*?)<\/string-array>/g, (whole, attrs, body) => {
+        const name = attrs.match(/\bname="([^"]+)"/)?.[1];
+        if (!name) return whole;
+        let i = 0;
+        const next = body.replace(/<item([^>]*)>[\s\S]*?<\/item>/g, (item, rest) => {
+          const value = map.get(`${name}[${i++}]`);
+          return value ? `<item${rest}>${xmlEscape(value)}</item>` : item;
+        });
+        return `<string-array ${attrs}>${next}</string-array>`;
+      });
+      return out;
+    }
+    case "xliff": return applyXliff(content, map);
+    case "properties":
+    case "ini": {
+      const sections = format === "ini";
+      let section = "";
+      return assertString(content).split(/(\r?\n)/).map((part) => {
+        if (/^\r?\n$/.test(part)) return part;
+        const line = part.trim();
+        if (sections) {
+          const sec = line.match(/^\[([^\]]+)\]$/);
+          if (sec) { section = sec[1].trim(); return part; }
+        }
+        const m = part.match(/^(\s*[^=:#!;][^=:]*?\s*[=:]\s*)(.*)$/);
+        if (!m || line.startsWith("#") || line.startsWith("!") || line.startsWith(";")) return part;
+        const bareKey = m[1].replace(/\s*[=:]\s*$/, "").trim();
+        const key = (section ? `${section}.` : "") + bareKey;
+        const value = map.get(key);
+        if (!value) return part;
+        const escaped = String(value).replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/\t/g, "\\t");
+        return m[1] + escaped;
+      }).join("");
+    }
     default:
-      throw new TypeError(`No writer for format: ${format} (supported: json, rpgmaker, csv, godot, po)`);
+      throw new TypeError(`No writer for format: ${format} (supported: json, rpgmaker, csv, godot, po, xml, xliff, properties, ini)`);
   }
 }
 
@@ -719,14 +1019,6 @@ const ENV_KEYS = {
   gemini: "GEMINI_API_KEY",
 };
 
-const STYLE_NOTES = {
-  formal:
-    "Register: clear, natural Modern Standard Arabic (فصحى) as written in professionally localized games — warm and readable, never stiff or textbook-like. UI labels use the concise forms Arab players expect (e.g. الإعدادات، متابعة، حفظ).",
-  "dialect-sa":
-    "Register: Saudi dialect (لهجة سعودية) for dialogue and character voice so it sounds like real Saudi speech; keep menus, settings, and system messages in clear فصحى so every player understands them. Avoid Arabizi (Latin-script Arabic) entirely.",
-  "dialect-eg":
-    "Register: Egyptian dialect (لهجة مصرية) for dialogue and character voice so it sounds like real Egyptian speech; keep menus, settings, and system messages in clear فصحى. Avoid Arabizi (Latin-script Arabic) entirely.",
-};
 
 /**
  * Built-in gaming glossary (EN -> AR), merged under any user glossary.
@@ -783,10 +1075,10 @@ const MOCK_DICTIONARY = {
  * the exact instructions are inspectable and testable — translation
  * quality here is a designed behavior, not an accident.
  */
-export function systemPrompt({ glossary, style } = {}) {
+export function systemPrompt({ glossary, style, dialect, mixed } = {}) {
   const lines = [
     "You are a professional video-game localizer translating a game from English into Arabic. Your output must read as if the game was originally written in Arabic for Arab players — never as literal, word-for-word machine translation.",
-    STYLE_NOTES[style] ?? STYLE_NOTES.formal,
+    dialectPrompt(dialect ?? style ?? "fusha", { mixed }),
     "",
     "Context is everything:",
     "- Each string arrives with its key name, any speaker/scene note, and the neighboring strings before and after it. Read them all before translating: dialogue lines form one conversation, menu items form one screen.",
@@ -840,18 +1132,22 @@ export function enrichContext(entries, { window = 1 } = {}) {
  */
 export function buildPrompt(entries, options = {}) {
   const {
-    style = "formal",
+    style,
+    dialect,
+    mixed = false,
     glossary = {},
     useDefaultGlossary = true,
   } = options;
+  const dialectId = getDialect(dialect ?? style ?? "fusha").id;
   const merged = {
     ...(useDefaultGlossary ? GAMING_GLOSSARY : {}),
+    ...DIALECTS[dialectId].glossary,
     ...parseGlossary(glossary ?? {}),
   };
   const enriched = enrichContext(
     entries.map((e, i) => (typeof e === "string" ? { key: String(i), source: e } : e)),
   );
-  const system = systemPrompt({ glossary: merged, style });
+  const system = systemPrompt({ glossary: merged, dialect: dialectId, mixed });
   const user = JSON.stringify(
     enriched.map((e) => ({
       key: e.key,
@@ -880,12 +1176,35 @@ export function qaFlags(source, translated, options = {}) {
   for (const issue of validatePlaceholders(source, translated)) {
     flags.push({ type: "placeholder", message: issue });
   }
+  const dialectId = resolveDialect(options.dialect ?? options.style);
   const glossary = {
     ...(options.useDefaultGlossary === false ? {} : GAMING_GLOSSARY),
+    ...(dialectId ? DIALECTS[dialectId].glossary : {}),
     ...parseGlossary(options.glossary ?? {}),
   };
   for (const v of checkGlossary(source, translated, glossary)) {
     flags.push({ type: "glossary", message: v.message });
+  }
+  const maxChars = resolveLengthLimit({ key: options.key, maxChars: options.entryMaxChars }, options);
+  if (maxChars !== undefined && [...translated].length > maxChars) {
+    flags.push({
+      type: "length-limit",
+      message: `translation is ${[...translated].length} characters, over the ${maxChars}-character UI limit`,
+    });
+  }
+  // Numbers must survive translation (damage, prices, counts). Arabic-Indic
+  // digits count as their Western equivalents.
+  const numbersIn = (text) => (String(text)
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .match(/\d+(?:[.,]\d+)?/g) ?? []).sort();
+  const srcNumbers = numbersIn(findPlaceholders(source).reduce((a, p) => a.replace(p, " "), source));
+  const dstNumbers = numbersIn(findPlaceholders(translated).reduce((a, p) => a.replace(p, " "), translated));
+  if (srcNumbers.join(",") !== dstNumbers.join(",")) {
+    flags.push({
+      type: "number-mismatch",
+      message: `numbers differ: source has [${srcNumbers.join(", ")}], translation has [${dstNumbers.join(", ")}]`,
+    });
   }
   const ratio = translated.length / Math.max(1, source.length);
   if (source.length >= 8 && ratio > (options.maxExpansion ?? 1.8)) {
@@ -912,6 +1231,11 @@ export function qaFlags(source, translated, options = {}) {
   }
   if (containsArabic(source) === false && !containsArabic(translated) && /[A-Za-z]/.test(source)) {
     flags.push({ type: "no-arabic", message: "translation contains no Arabic" });
+  }
+  if (dialectId) {
+    flags.push(...dialectQaFlags(source, translated, {
+      dialect: dialectId, mixed: options.mixed, key: options.key,
+    }));
   }
   return flags;
 }
@@ -942,23 +1266,74 @@ function parseTranslationResponse(text, chunk) {
   return byKey;
 }
 
-async function fetchWithRetry(fetchImpl, url, init, { retries = 3, baseDelayMs = 500 } = {}) {
+const STATUS_HINTS = {
+  400: "bad request — check the model name and request shape",
+  401: "authentication failed — check the API key",
+  403: "forbidden — the key may lack access to this model",
+  404: "not found — check the model name",
+  429: "rate limited",
+};
+
+function retryDelayMs(res, attempt, baseDelayMs) {
+  const header = res?.headers?.get?.("retry-after");
+  if (header) {
+    const seconds = Number(header);
+    if (Number.isFinite(seconds) && seconds > 0) return Math.min(seconds * 1000, 60_000);
+    const at = Date.parse(header); // HTTP-date form
+    if (!Number.isNaN(at)) return Math.min(Math.max(at - Date.now(), 0), 60_000);
+  }
+  // Exponential backoff with full jitter, capped.
+  return Math.min(baseDelayMs * 2 ** attempt, 30_000) * (0.5 + Math.random() / 2);
+}
+
+/**
+ * fetch with timeout + retry/backoff. Retries 429/5xx, network failures
+ * and timeouts; never retries other 4xx (they will not fix themselves).
+ * Errors name the provider and status with an actionable hint, and never
+ * include the API key.
+ */
+async function fetchWithRetry(fetchImpl, url, init, {
+  retries = 3, baseDelayMs = 500, timeoutMs = 60_000, provider = "provider",
+} = {}) {
   let lastError;
   for (let attempt = 0; attempt <= retries; attempt++) {
-    const res = await fetchImpl(url, init);
+    let res;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        res = await fetchImpl(url, { ...init, signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err) {
+      const timedOut = err?.name === "AbortError";
+      lastError = new Error(
+        timedOut
+          ? `${provider} request timed out after ${timeoutMs}ms`
+          : `${provider} request failed: ${err?.message ?? err}`,
+      );
+      if (attempt === retries) throw lastError;
+      await new Promise((r) => setTimeout(r, retryDelayMs(null, attempt, baseDelayMs)));
+      continue;
+    }
     if (res.ok) return res;
     const retryable = res.status === 429 || res.status >= 500;
     const body = await res.text().catch(() => "");
-    lastError = new Error(`Provider request failed: HTTP ${res.status} ${body.slice(0, 200)}`);
+    const hint = STATUS_HINTS[res.status] ?? (res.status >= 500 ? "provider server error" : "");
+    lastError = new Error(
+      `${provider} request failed: HTTP ${res.status}${hint ? ` (${hint})` : ""}` +
+      (body ? ` — ${body.slice(0, 200)}` : ""),
+    );
+    lastError.status = res.status;
     if (!retryable || attempt === retries) throw lastError;
-    const retryAfter = Number(res.headers?.get?.("retry-after")) * 1000;
-    const delay = retryAfter > 0 ? retryAfter : baseDelayMs * 2 ** attempt;
-    await new Promise((r) => setTimeout(r, delay));
+    await new Promise((r) => setTimeout(r, retryDelayMs(res, attempt, baseDelayMs)));
   }
   throw lastError;
 }
 
-async function callProvider(provider, { apiKey, model, system, user, fetchImpl, retries }) {
+async function callProvider(provider, { apiKey, model, system, user, fetchImpl, retries, timeoutMs, retryBaseDelayMs }) {
+  const retryOpts = { retries, timeoutMs, baseDelayMs: retryBaseDelayMs, provider };
   if (provider === "openai") {
     const res = await fetchWithRetry(fetchImpl, "https://api.openai.com/v1/chat/completions", {
       method: "POST",
@@ -971,7 +1346,7 @@ async function callProvider(provider, { apiKey, model, system, user, fetchImpl, 
           { role: "user", content: user },
         ],
       }),
-    }, { retries });
+    }, retryOpts);
     const data = await res.json();
     return data.choices?.[0]?.message?.content ?? "";
   }
@@ -990,7 +1365,7 @@ async function callProvider(provider, { apiKey, model, system, user, fetchImpl, 
         system,
         messages: [{ role: "user", content: user }],
       }),
-    }, { retries });
+    }, retryOpts);
     const data = await res.json();
     return (data.content ?? []).filter((b) => b.type === "text").map((b) => b.text).join("");
   }
@@ -1004,7 +1379,7 @@ async function callProvider(provider, { apiKey, model, system, user, fetchImpl, 
         contents: [{ role: "user", parts: [{ text: user }] }],
         generationConfig: { temperature: 0.3 },
       }),
-    }, { retries });
+    }, retryOpts);
     const data = await res.json();
     return (data.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("");
   }
@@ -1018,7 +1393,9 @@ async function callProvider(provider, { apiKey, model, system, user, fetchImpl, 
  * @param {string} [options.apiKey] defaults to the provider's env var
  * @param {string} [options.model]
  * @param {object|string} [options.glossary] term map or parseable glossary
- * @param {'formal'|'dialect-sa'|'dialect-eg'} [options.style='formal']
+ * @param {string} [options.dialect='fusha'] dialect id/alias (see DIALECT_IDS)
+ * @param {string} [options.style] legacy alias: formal|dialect-sa|dialect-eg
+ * @param {boolean} [options.mixed=false] dialogue in dialect, UI in فصحى
  * @param {object} [options.dictionary] extra mock-provider dictionary
  * @param {number} [options.chunkSize=25]
  * @param {Function} [options.fetch] custom fetch (testing / proxies)
@@ -1027,17 +1404,43 @@ async function callProvider(provider, { apiKey, model, system, user, fetchImpl, 
 export function createTranslator(options = {}) {
   const {
     provider = "mock",
-    style = "formal",
+    style,
+    dialect,
+    mixed = false,
     chunkSize = 25,
     retries = 3,
     fetch: fetchImpl = globalThis.fetch,
   } = options;
   if (!["mock", "openai", "anthropic", "gemini"].includes(provider)) {
-    throw new TypeError(`Unknown provider: ${provider}`);
+    throw new TypeError(`Unknown provider: ${provider} (expected mock, openai, anthropic, or gemini)`);
+  }
+  // Legacy style names resolve through the dialect registry; an unknown
+  // style keeps its old error wording, unknown dialect names its own.
+  let dialectId;
+  try {
+    dialectId = getDialect(dialect ?? style ?? "fusha").id;
+  } catch (err) {
+    if (dialect === undefined && style !== undefined) {
+      throw new TypeError(
+        `Unknown style: ${style} (expected formal, dialect-sa, dialect-eg, or any dialect id via the dialect option)`,
+      );
+    }
+    throw err;
+  }
+  if (!Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > 500) {
+    throw new RangeError("chunkSize must be an integer between 1 and 500");
+  }
+  if (!Number.isInteger(retries) || retries < 0 || retries > 10) {
+    throw new RangeError("retries must be an integer between 0 and 10");
+  }
+  const timeoutMs = options.timeoutMs ?? 60_000;
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 1) {
+    throw new RangeError("timeoutMs must be a positive number");
   }
   const useDefaultGlossary = options.useDefaultGlossary !== false;
   const glossary = {
     ...(useDefaultGlossary ? GAMING_GLOSSARY : {}),
+    ...DIALECTS[dialectId].glossary,
     ...(options.glossary ? parseGlossary(options.glossary) : {}),
   };
   const model = options.model ?? DEFAULT_MODELS[provider] ?? null;
@@ -1058,19 +1461,28 @@ export function createTranslator(options = {}) {
     let rawByKey;
     if (provider === "mock") {
       rawByKey = new Map(prepared.map((entry) => {
-        const hit = dictionary[entry.protectedSource.trim().toLowerCase()];
+        const key = entry.protectedSource.trim().toLowerCase();
+        // Dialect examples/glossary first so mock output actually shows
+        // the requested register; then the generic dictionary.
+        const example = DIALECTS[dialectId].examples.find(
+          (e) => e.en.toLowerCase() === key,
+        );
+        const hit = example?.ar
+          ?? DIALECTS[dialectId].glossary[key]
+          ?? dictionary[key];
         return [entry.key, hit ?? entry.protectedSource];
       }));
     } else {
       // Context-aware prompt: neighbors, speaker/scene notes, key groups,
       // glossary and style all flow into the request (see buildPrompt).
       const { system, user } = buildPrompt(prepared, {
-        style,
+        dialect: dialectId,
+        mixed,
         glossary,
         useDefaultGlossary: false, // already merged above
       });
       const responseText = await callProvider(provider, {
-        apiKey, model, system, user, fetchImpl, retries,
+        apiKey, model, system, user, fetchImpl, retries, timeoutMs, retryBaseDelayMs: options.retryBaseDelayMs,
       });
       rawByKey = parseTranslationResponse(responseText, prepared);
     }
@@ -1078,9 +1490,20 @@ export function createTranslator(options = {}) {
       const raw = rawByKey.get(entry.key) ?? "";
       const translated = restorePlaceholders(String(raw), entry.map);
       const flags = qaFlags(entry.source, translated, {
+        dialect: dialectId,
+        mixed,
         glossary,
         useDefaultGlossary: false, // already merged
+        key: entry.key,
+        entryMaxChars: entry.maxChars,
+        maxChars: options.maxChars,
       });
+      if (provider !== "mock" && !rawByKey.has(entry.key)) {
+        flags.unshift({
+          type: "missing-from-response",
+          message: `${provider} returned no translation for key "${entry.key}" — retry or translate it manually`,
+        });
+      }
       return {
         key: entry.key,
         source: entry.source,
@@ -1098,6 +1521,8 @@ export function createTranslator(options = {}) {
   return {
     provider,
     model,
+    dialect: dialectId,
+    mixed,
     /**
      * Translate entries ([{key, source, context?}] or plain strings).
      * Returns [{key, source, translated, issues}] in input order.
@@ -1154,7 +1579,7 @@ export function createTranslator(options = {}) {
           null, 2,
         );
         const text = await callProvider(provider, {
-          apiKey, model, system, user, fetchImpl, retries,
+          apiKey, model, system, user, fetchImpl, retries, timeoutMs, retryBaseDelayMs: options.retryBaseDelayMs,
         });
         const byKey = parseTranslationResponse(text, chunk);
         for (const r of chunk) {
@@ -1198,6 +1623,7 @@ export async function localizeContent(content, format, translator, options = {})
   const localized = applyTranslations(content, format, finalResults);
   const report = coverageReport(
     finalResults.map((r) => ({ key: r.key, source: r.source, target: r.translated })),
+    { maxChars: options.maxChars, glossary: options.glossary, dialect: options.dialect ?? translator.dialect, mixed: options.mixed ?? translator.mixed },
   );
   return { content: localized, entries, results: finalResults, report };
 }
@@ -1215,11 +1641,21 @@ export default {
   parseGlossary,
   checkGlossary,
   GAMING_GLOSSARY,
+  DIALECTS,
+  DIALECT_IDS,
+  DIALECT_HIERARCHY,
+  resolveDialect,
+  getDialect,
+  dialectPrompt,
+  detectDialect,
+  dialectQaFlags,
+  isUiKey,
   systemPrompt,
   enrichContext,
   buildPrompt,
   qaFlags,
   coverageReport,
+  resolveLengthLimit,
   applyTranslations,
   createTranslator,
   localizeContent,

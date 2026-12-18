@@ -4,11 +4,13 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   detectFormat, extractStrings, findPlaceholders, protectPlaceholders,
   restorePlaceholders, validatePlaceholders, reshapeArabic, containsArabic,
   parseGlossary, checkGlossary, GAMING_GLOSSARY, buildPrompt, enrichContext,
   qaFlags, coverageReport, applyTranslations, createTranslator, localizeContent,
+  DIALECTS, DIALECT_IDS, DIALECT_HIERARCHY, resolveDialect, getDialect, detectDialect, dialectQaFlags,
 } from "../src/index.js";
 
 /* Extraction */
@@ -431,7 +433,7 @@ test("back-translation check flags meaning drift", async () => {
 });
 
 /* CLI */
-const cli = new URL("../bin/game-arabizer.js", import.meta.url).pathname;
+const cli = fileURLToPath(new URL("../bin/game-arabizer.js", import.meta.url));
 
 test("CLI reshape", () => {
   const out = execFileSync("node", [cli, "reshape", "لا"], { encoding: "utf8" }).trim();
@@ -455,4 +457,322 @@ test("CLI scan + translate mock + check", () => {
   writeFileSync(csv, "key,source,target\nplay,Play,العب\n");
   const check = execFileSync("node", [cli, "check", csv], { encoding: "utf8" });
   assert.match(check, /Coverage: 100%/);
+});
+
+/* v1.1.0: Android XML, properties/INI, QA limits, provider robustness */
+
+test("detect + extract Android strings.xml (skips translatable=false)", () => {
+  const xml = `<resources>
+    <string name="play">Play</string>
+    <string name="brand" translatable="false">Phoenix</string>
+    <string name="hp">Health: %1$d</string>
+    <plurals name="coins"><item quantity="one">%d coin</item><item quantity="other">%d coins</item></plurals>
+    <string-array name="diff"><item>Easy</item><item>Hard</item></string-array>
+  </resources>`;
+  assert.equal(detectFormat("strings.xml"), "xml");
+  const entries = extractStrings(xml, "xml");
+  assert.deepEqual(entries.map((e) => e.key),
+    ["play", "hp", "coins.one", "coins.other", "diff[0]", "diff[1]"]);
+  assert.match(entries[2].context, /plural/);
+  assert.deepEqual(findPlaceholders("Health: %1$d"), ["%1$d"]);
+});
+
+test("write Android strings.xml back, preserving untouched nodes", () => {
+  const xml = `<resources><string name="play">Play</string><string name="brand" translatable="false">Phoenix</string></resources>`;
+  const out = applyTranslations(xml, "xml", { play: "العب" });
+  assert.match(out, /<string name="play">العب<\/string>/);
+  assert.match(out, /translatable="false">Phoenix</);
+});
+
+test("extract + write .properties and INI with sections", () => {
+  assert.equal(detectFormat("messages.properties"), "properties");
+  assert.equal(detectFormat("game.ini"), "ini");
+  const props = "# comment\nmenu.play=Play\nmenu.quit=Quit\n";
+  assert.deepEqual(extractStrings(props, "properties").map((e) => e.key),
+    ["menu.play", "menu.quit"]);
+  assert.match(applyTranslations(props, "properties", { "menu.play": "العب" }),
+    /# comment\nmenu\.play=العب/);
+  const ini = "[menu]\nplay=Play\n[hud]\nplay=Play HUD\n";
+  assert.deepEqual(extractStrings(ini, "ini").map((e) => e.key), ["menu.play", "hud.play"]);
+  const out = applyTranslations(ini, "ini", { "hud.play": "العب" });
+  assert.match(out, /\[menu\]\nplay=Play\n\[hud\]\nplay=العب/);
+});
+
+test("QA flags UI length limits and dropped numbers", () => {
+  const long = qaFlags("Settings", "إعدادات اللعبة الرئيسية", { key: "menu.settings", maxChars: { "menu.": 10 } });
+  assert.ok(long.some((f) => f.type === "length-limit"));
+  const dropped = qaFlags("Deal 50 damage", "ألحق ضررًا بالعدو", {});
+  assert.ok(dropped.some((f) => f.type === "number-mismatch"));
+  const arabicDigits = qaFlags("Deal 50 damage", "ألحق ٥٠ من الضرر", {});
+  assert.ok(!arabicDigits.some((f) => f.type === "number-mismatch"));
+});
+
+test("coverageReport reports limits, glossary violations, inconsistency", () => {
+  const report = coverageReport([
+    { key: "menu.settings", source: "Settings", target: "إعدادات اللعبة الرئيسية" },
+    { key: "pause.settings", source: "Settings", target: "الضبط" },
+  ], { maxChars: { "menu.": 10 } });
+  assert.equal(report.lengthLimitIssues.length, 1);
+  assert.equal(report.glossaryViolations.length, 1);
+  assert.equal(report.inconsistent.length, 1);
+  assert.equal(report.inconsistent[0].translations.length, 2);
+  assert.equal(report.needsReview, 2);
+});
+
+test("provider retries network failures, not 401s, and times out", async () => {
+  let calls = 0;
+  const flaky = async () => {
+    calls++;
+    if (calls < 3) throw new Error("ECONNRESET");
+    return { ok: true, status: 200, headers: { get: () => null },
+      json: async () => ({ choices: [{ message: { content: '[{"key":"a","translated":"مرحبًا"}]' } }] }),
+      text: async () => "" };
+  };
+  const t = createTranslator({ provider: "openai", apiKey: "x", fetch: flaky, retryBaseDelayMs: 1 });
+  const [r] = await t.translateBatch([{ key: "a", source: "Hello" }]);
+  assert.equal(r.translated, "مرحبًا");
+  assert.equal(calls, 3);
+
+  let calls401 = 0;
+  const badKey = async () => { calls401++; return { ok: false, status: 401,
+    headers: { get: () => null }, text: async () => "bad key" }; };
+  await assert.rejects(
+    createTranslator({ provider: "openai", apiKey: "x", fetch: badKey, retryBaseDelayMs: 1 })
+      .translateBatch([{ key: "a", source: "Hello" }]),
+    /HTTP 401 \(authentication failed/);
+  assert.equal(calls401, 1);
+
+  const hang = (url, init) => new Promise((_, reject) =>
+    init.signal.addEventListener("abort", () => {
+      const e = new Error("aborted"); e.name = "AbortError"; reject(e);
+    }));
+  await assert.rejects(
+    createTranslator({ provider: "gemini", apiKey: "x", fetch: hang, timeoutMs: 20, retries: 0 })
+      .translateBatch([{ key: "a", source: "Hello" }]),
+    /timed out after 20ms/);
+});
+
+test("provider response missing a key is flagged, options validated", async () => {
+  const empty = async () => ({ ok: true, status: 200, headers: { get: () => null },
+    json: async () => ({ choices: [{ message: { content: "[]" } }] }), text: async () => "" });
+  const [r] = await createTranslator({ provider: "openai", apiKey: "x", fetch: empty })
+    .translateBatch([{ key: "a", source: "Hello" }]);
+  assert.ok(r.flags.some((f) => f.type === "missing-from-response"));
+  assert.throws(() => createTranslator({ style: "klingon" }), /Unknown style/);
+  assert.throws(() => createTranslator({ chunkSize: 0 }), /chunkSize/);
+});
+
+test("CLI rejects unknown flags cleanly and checks with --max-chars", () => {
+  const dir = mkdtempSync(join(tmpdir(), "game-arabizer-"));
+  const csv = join(dir, "strings.csv");
+  writeFileSync(csv, "key,source,target\nmenu.settings,Settings,إعدادات اللعبة الرئيسية\n");
+  let out = "";
+  try {
+    execFileSync("node", [cli, "check", csv, "--max-chars", "10"], { encoding: "utf8" });
+  } catch (err) { out = err.stdout; }
+  assert.match(out, /length limit \[menu\.settings\]/);
+  assert.throws(
+    () => execFileSync("node", [cli, "check", csv, "--nope"], { encoding: "utf8", stdio: "pipe" }),
+    /Unknown flag: --nope/);
+});
+
+/* Dialects */
+test("dialect registry: 45 dialects, country -> region hierarchy", () => {
+  assert.equal(DIALECT_IDS.length, 45);
+  for (const id of ["fusha","saudi","qassimi","hijazi","najdi","sharqi","janubi","shamali",
+    "gulf","kuwaiti","emirati","qatari","bahraini","omani","egyptian","saidi","alexandrian",
+    "levantine","syrian","lebanese","palestinian","jordanian","iraqi","baghdadi","basrawi",
+    "moslawi","moroccan","tangier","hassaniya","algerian","algiers","orani","tunisian",
+    "tunis","sfaxi","libyan","tripolitanian","benghazi","yemeni","sanaani","adeni","hadrami",
+    "sudanese","khartoumi","darfuri"]) assert.ok(DIALECTS[id], id);
+  assert.deepEqual([...DIALECT_HIERARCHY.saudi],
+    ["qassimi","hijazi","najdi","sharqi","janubi","shamali"]);
+  assert.equal(DIALECTS.qassimi.parent, "saudi");
+  assert.equal(DIALECTS.baghdadi.parent, "iraqi");
+  assert.equal(DIALECTS.sanaani.parent, "yemeni");
+  assert.match(DIALECTS.qassimi.profile.particles, /وشلونك|هالحين/);
+  assert.match(DIALECTS.qassimi.profile.spelling, /قهيوة/);
+  assert.match(DIALECTS.hijazi.profile.future, /حـ/);
+  assert.match(DIALECTS.sanaani.profile.future, /شـ/);
+  assert.match(DIALECTS.hadrami.profile.particles, /بغيت/);
+  assert.notEqual(DIALECTS.kuwaiti, DIALECTS.gulf);
+  assert.match(DIALECTS.kuwaiti.profile.particles, /خوش/);
+  assert.match(DIALECTS.kuwaiti.profile.questions, /شكو/);
+  for (const d of Object.values(DIALECTS)) {
+    assert.ok(d.examples.length >= 3, d.id);
+    assert.ok(d.profile.negation && d.profile.future && d.profile.questions, d.id);
+  }
+});
+
+test("resolveDialect aliases incl. legacy styles", () => {
+  assert.equal(resolveDialect("formal"), "fusha");
+  assert.equal(resolveDialect("dialect-sa"), "saudi");
+  assert.equal(resolveDialect("dialect-eg"), "egyptian");
+  assert.equal(resolveDialect("kw"), "kuwaiti");
+  assert.equal(resolveDialect("qassimi"), "qassimi");
+  assert.equal(resolveDialect("قصيمية"), "qassimi");
+  assert.equal(resolveDialect("najdi"), "najdi");
+  assert.equal(resolveDialect("ae"), "emirati");
+  assert.equal(resolveDialect("sy"), "syrian");
+  assert.equal(resolveDialect("baghdadi"), "baghdadi");
+  assert.equal(resolveDialect("darija"), "moroccan");
+  assert.equal(resolveDialect("klingon"), null);
+  assert.throws(() => getDialect("klingon"), /Unknown dialect/);
+  assert.throws(() => createTranslator({ dialect: "klingon" }), /Unknown dialect/);
+});
+
+test("buildPrompt injects dialect profile, examples, glossary overrides", () => {
+  const eg = buildPrompt([{ key: "dialogue.1", source: "Come on!" }], { dialect: "egyptian" }).system;
+  assert.match(eg, /Egyptian dialect/);
+  assert.match(eg, /عايز/);
+  assert.match(eg, /ما\.\.\.ش/);
+  assert.match(eg, /دلوقتي/);
+  assert.match(eg, /"now" -> "دلوقتي"/);
+  const kw = buildPrompt([{ key: "a", source: "Hi" }], { dialect: "kuwaiti" }).system;
+  assert.match(kw, /Kuwaiti dialect/);
+  assert.match(kw, /چذي/);
+  assert.match(kw, /شلونك/);
+  assert.match(kw, /"come on" -> "يالله"/);
+  // User glossary still wins over dialect overrides.
+  const user = buildPrompt([{ key: "a", source: "Now" }],
+    { dialect: "egyptian", glossary: { now: "حالًا" } }).system;
+  assert.match(user, /"now" -> "حالًا"/);
+});
+
+test("mixed mode prompt: dialogue dialect, UI formal", () => {
+  const { system } = buildPrompt([{ key: "menu.play", source: "Play" }],
+    { dialect: "saudi", mixed: true });
+  assert.match(system, /MIXED MODE/);
+  assert.match(system, /menus, settings, buttons, HUD labels/);
+});
+
+test("mock provider speaks the requested dialect", async () => {
+  const line = "Come on, hero! We need to hurry — the boss is waiting for us now, and I want that treasure!";
+  const ma = await createTranslator({ dialect: "moroccan" })
+    .translateBatch([{ key: "dialogue.1", source: line }]);
+  assert.match(ma[0].translated, /بغيت/);
+  assert.match(ma[0].translated, /دابا/);
+  assert.ok(!ma[0].flags.some((f) => f.type.startsWith("dialect")));
+  const kw = await createTranslator({ dialect: "kuwaiti" })
+    .translateBatch([{ key: "dialogue.1", source: "How are you? This is a really nice sword!" }]);
+  assert.match(kw[0].translated, /شلونك/);
+  assert.match(kw[0].translated, /خوش/);
+  const now = await createTranslator({ dialect: "egyptian" })
+    .translateBatch([{ key: "a", source: "Now" }]);
+  assert.equal(now[0].translated, "دلوقتي");
+  assert.equal(createTranslator({ style: "dialect-sa" }).dialect, "saudi");
+});
+
+test("dialect QA: missing markers and wrong-dialect leakage", () => {
+  const formalLine = "هيا أيها البطل علينا أن نسرع الآن قبل فوات الأوان";
+  const missing = dialectQaFlags("Hurry up hero we must go now", formalLine,
+    { dialect: "egyptian", key: "dialogue.1" });
+  assert.ok(missing.some((f) => f.type === "dialect-missing"));
+  const egyptianInSaudi = dialectQaFlags("I want it now hero come here",
+    "أنا عايز الكنز دلوقتي يا بطل تعالى هنا بسرعة", { dialect: "saudi", key: "dialogue.1" });
+  assert.ok(egyptianInSaudi.some((f) => f.type === "dialect-mismatch"));
+  const goodSaudi = dialectQaFlags("I want it now hero come here",
+    "أبغى الكنز الحين يا بطل تعال هنا بسرعة", { dialect: "saudi", key: "dialogue.1" });
+  assert.equal(goodSaudi.length, 0);
+  // Short UI strings are exempt from dialect-missing.
+  assert.equal(dialectQaFlags("Play", "العب", { dialect: "moroccan", key: "menu.play" }).length, 0);
+  // Fusha flags dialect leakage.
+  const leak = dialectQaFlags("I want it now", "أنا عايز ده دلوقتي", { dialect: "fusha" });
+  assert.ok(leak.some((f) => f.type === "dialect-mismatch"));
+  // Mixed mode: dialect in a UI string is a mismatch, formal UI is fine.
+  const uiDialect = dialectQaFlags("Settings", "إعدادات دلوقتي", { dialect: "egyptian", mixed: true, key: "menu.settings" });
+  assert.ok(uiDialect.some((f) => f.type === "dialect-mismatch"));
+  assert.equal(dialectQaFlags("Settings", "الإعدادات", { dialect: "egyptian", mixed: true, key: "menu.settings" }).length, 0);
+  // qaFlags integration.
+  const viaQa = qaFlags("Hurry up hero we must go now", formalLine,
+    { dialect: "levantine", key: "dialogue.2" });
+  assert.ok(viaQa.some((f) => f.type === "dialect-missing"));
+});
+
+test("detectDialect scores shared and unique markers", () => {
+  const kw = detectDialect("شلونك؟ هذا خوش سيف وايد قوي، مو چذي؟");
+  assert.ok((kw.scores.kuwaiti ?? 0) >= 4);
+  const ma = detectDialect("بغيت نمشيو دابا، بزاف ديال الوقت ضاع");
+  assert.ok((ma.scores.moroccan ?? 0) >= 3);
+});
+
+test("CLI dialects command and --dialect translate", () => {
+  const list = execFileSync("node", [cli, "dialects"], { encoding: "utf8" });
+  assert.match(list, /kuwaiti\s+Kuwaiti/);
+  assert.match(list, /qassimi\s+Qassimi/);
+  assert.match(list, /baghdadi/);
+  assert.match(list, /moroccan/);
+  const dir = mkdtempSync(join(tmpdir(), "game-arabizer-"));
+  const input = join(dir, "en.json");
+  const out = join(dir, "ar.json");
+  writeFileSync(input, JSON.stringify({ dialogue: { line: "Now" } }));
+  execFileSync("node", [cli, "translate", input, "--provider", "mock",
+    "--dialect", "qassimi", "--out", out], { encoding: "utf8" });
+  assert.match(readFileSync(out, "utf8"), /هالحين/);
+});
+
+/* v1.4.0: XLIFF + broader placeholder protection */
+const XLF12 = `<?xml version="1.0" encoding="UTF-8"?>
+<xliff version="1.2" xmlns="urn:oasis:names:tc:xliff:document:1.2">
+  <file source-language="en" datatype="plaintext" original="menu">
+    <body>
+      <trans-unit id="menu.play"><source>Play</source><note>main menu</note></trans-unit>
+      <trans-unit id="menu.hello"><source>Hello <x id="1"/>{name} &amp; co</source><target>old</target></trans-unit>
+      <trans-unit id="skip" translate="no"><source>Keep</source></trans-unit>
+    </body>
+  </file>
+</xliff>`;
+const XLF2 = `<?xml version="1.0"?>
+<xliff version="2.0" xmlns="urn:oasis:names:tc:xliff:document:2.0" srcLang="en">
+  <file id="f1"><unit id="u1"><segment><source>Settings</source></segment></unit>
+  <unit id="u2"><segment><source>One</source></segment><segment><source>Two</source></segment></unit></file>
+</xliff>`;
+
+test("xliff: detect and extract 1.2 (skips translate=no, keeps tags)", () => {
+  assert.equal(detectFormat("Menu.xlf"), "xliff");
+  assert.equal(detectFormat("Menu.xliff"), "xliff");
+  const e = extractStrings(XLF12, "xliff");
+  assert.deepEqual(e.map((x) => x.key), ["menu.play", "menu.hello"]);
+  assert.equal(e[0].context, "main menu");
+  assert.equal(e[1].target, "old");
+  assert.equal(e[1].source, 'Hello <x id="1"/>{name} &amp; co');
+});
+
+test("xliff: writer sets/replaces targets, declares ar, keeps untouched units", () => {
+  const out = applyTranslations(XLF12, "xliff", { "menu.play": "العب", "menu.hello": 'مرحبًا <x id="1"/>{name} & شركاه' });
+  assert.match(out, /<source>Play<\/source><target state="translated">العب<\/target>/);
+  assert.match(out, /<target state="translated">مرحبًا <x id="1"\/>\{name\} &amp; شركاه<\/target>/);
+  assert.doesNotMatch(out, /old/);
+  assert.match(out, /target-language="ar"/);
+  assert.match(out, /<trans-unit id="skip" translate="no"><source>Keep<\/source><\/trans-unit>/);
+  assert.deepEqual(extractStrings(out, "xliff").map((x) => x.target).filter(Boolean).length, 2);
+});
+
+test("xliff 2.0: units, multi-segment keys, trgLang", () => {
+  const e = extractStrings(XLF2, "xliff");
+  assert.deepEqual(e.map((x) => x.key), ["u1", "u2#0", "u2#1"]);
+  const out = applyTranslations(XLF2, "xliff", { u1: "الإعدادات", "u2#1": "اثنان" });
+  assert.match(out, /<target>الإعدادات<\/target>/);
+  assert.match(out, /<source>Two<\/source><target>اثنان<\/target>/);
+  assert.doesNotMatch(out, /<source>One<\/source><target>/);
+  assert.match(out, /trgLang="ar"/);
+});
+
+test("xliff: mock pipeline round trip keeps inline tags and placeholders", async () => {
+  const { content, report } = await localizeContent(XLF12, "xliff", createTranslator({ provider: "mock" }));
+  assert.match(content, /<target[^>]*>[^<]*العب/);
+  assert.ok(extractStrings(content, "xliff").every((e) => e.target));
+  assert.ok(report);
+});
+
+test("placeholders: printf flags, named, ${var}, entities, RPG codes, @var@", () => {
+  const cases = ["%-5d", "%05.2f", "%1$s", "%(name)s", "%3$-8.2f", "${user}", "&amp;", "\\C[2]", "\\V[1]", "@name@", "%%", "\\t"];
+  for (const p of cases) {
+    assert.deepEqual(findPlaceholders(`a ${p} b`), [p], p);
+  }
+  assert.deepEqual(findPlaceholders("50% off today"), []);
+  assert.deepEqual(findPlaceholders("100% of players"), []);
+  const { text, map } = protectPlaceholders("Hi %(name)s, you have %05d &amp; ${x}");
+  assert.equal(restorePlaceholders(text, map), "Hi %(name)s, you have %05d &amp; ${x}");
+  assert.ok(validatePlaceholders("Gold: %-5d", "ذهب: ").length > 0);
 });
